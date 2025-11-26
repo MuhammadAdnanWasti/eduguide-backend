@@ -31,6 +31,11 @@ async function run() {
     const enrollmentCollection=client.db('eduguideai').collection('enrollments')
     const announcementCollection=client.db('eduguideai').collection('announcements')
     const practiceExamCollection=client.db('eduguideai').collection('practiceExams')
+    const assignmentMCQCollection=client.db('eduguideai').collection('assignmentMCQs')
+    
+    // Initialize Gemini AI
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
+    
     app.post('/users', async(req,res)=>{
  try {
     const { uid, name, email, photoURL, userType, createdAt, provider } = req.body;
@@ -145,10 +150,22 @@ app.get('/assignments', async (req, res) => {
   }
 });
 
-// POST - Create new submission
+// POST - Create new submission (Phase 1)
 app.post('/submissions', async (req, res) => {
   try {
-    const newSubmission = req.body;
+    const newSubmission = {
+      ...req.body,
+      phase1Text: req.body.submissionText, // Keep backward compatibility
+      phase1Status: 'pending',
+      phase1Marks: null,
+      phase1Feedback: null,
+      phase2Status: 'not-started',
+      phase2Answers: null,
+      phase2Results: null,
+      phase2Score: null,
+      phase2MaxScore: 10,
+      phase2SubmittedAt: null
+    };
     const result = await submissionCollection.insertOne(newSubmission);
     res.send({ ...newSubmission, _id: result.insertedId });
   } catch (error) {
@@ -189,7 +206,7 @@ app.get('/submissions/student/:studentId', async (req, res) => {
   }
 });
 
-// PATCH - Grade a submission
+// PATCH - Grade a submission (Phase 1)
 app.patch('/submissions/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -200,9 +217,9 @@ app.patch('/submissions/:id', async (req, res) => {
       { _id: new ObjectId(id) },
       { 
         $set: { 
-          marks, 
-          feedback, 
-          status, 
+          phase1Marks: marks, 
+          phase1Feedback: feedback, 
+          phase1Status: status, 
           gradedAt 
         } 
       },
@@ -214,6 +231,141 @@ app.patch('/submissions/:id', async (req, res) => {
     console.error('Error grading submission:', error);
     res.status(500).json({ 
       message: 'Failed to grade submission', 
+      error: error.message 
+    });
+  }
+});
+
+// POST - Generate MCQs for assignment using Gemini
+app.post('/assignments/:id/generate-mcqs', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    
+    // Get assignment details
+    const assignment = await assignmentCollection.findOne({ _id: new ObjectId(id) });
+    if (!assignment) {
+      return res.status(404).json({ message: 'Assignment not found' });
+    }
+
+    // Check if MCQs already exist
+    const existingMCQs = await assignmentMCQCollection.findOne({ assignmentId: id });
+    if (existingMCQs) {
+      return res.send(existingMCQs.questions);
+    }
+
+    // Generate MCQs using Gemini
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+    const prompt = `Generate exactly 10 multiple-choice questions about "${assignment.title}" in the subject of ${assignment.subject}. 
+    
+Assignment Description: ${assignment.description}
+
+Requirements:
+- Create 10 questions of varying difficulty
+- Each question should have 4 options (A, B, C, D)
+- Provide the correct answer for each question
+- Questions should test understanding of the topic
+
+Return ONLY a valid JSON array with this exact structure:
+[
+  {
+    "question": "Question text here?",
+    "options": ["Option A", "Option B", "Option C", "Option D"],
+    "correctAnswer": "A"
+  }
+]
+
+No additional text, just the JSON array.`;
+
+    const result = await model.generateContent(prompt);
+    const response = result.response;
+    let text = response.text();
+    
+    // Clean the response
+    text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+    
+    const questions = JSON.parse(text);
+
+    // Store MCQs in database
+    await assignmentMCQCollection.insertOne({
+      assignmentId: id,
+      questions,
+      generatedAt: new Date()
+    });
+
+    res.send(questions);
+  } catch (error) {
+    console.error('Error generating MCQs:', error);
+    res.status(500).json({ 
+      message: 'Failed to generate MCQs', 
+      error: error.message 
+    });
+  }
+});
+
+// POST - Submit Phase 2 (MCQ answers) and get auto-graded
+app.post('/submissions/:id/submit-phase2', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { answers } = req.body; // answers is an array like ['A', 'B', 'C', 'D', ...]
+    const { ObjectId } = require('mongodb');
+
+    // Get the submission
+    const submission = await submissionCollection.findOne({ _id: new ObjectId(id) });
+    if (!submission) {
+      return res.status(404).json({ message: 'Submission not found' });
+    }
+
+    // Get the MCQs for this assignment
+    const mcqData = await assignmentMCQCollection.findOne({ assignmentId: submission.assignmentId });
+    if (!mcqData) {
+      return res.status(404).json({ message: 'MCQs not found for this assignment' });
+    }
+
+    const questions = mcqData.questions;
+
+    // Calculate score
+    let correctCount = 0;
+    const results = answers.map((answer, index) => {
+      const isCorrect = answer === questions[index].correctAnswer;
+      if (isCorrect) correctCount++;
+      return {
+        questionIndex: index,
+        studentAnswer: answer,
+        correctAnswer: questions[index].correctAnswer,
+        isCorrect
+      };
+    });
+
+    const phase2Score = correctCount;
+    const phase2MaxScore = questions.length;
+
+    // Update submission with Phase 2 results
+    const updatedSubmission = await submissionCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { 
+        $set: { 
+          phase2Answers: answers,
+          phase2Results: results,
+          phase2Score,
+          phase2MaxScore,
+          phase2SubmittedAt: new Date(),
+          phase2Status: 'completed'
+        } 
+      },
+      { returnDocument: 'after' }
+    );
+
+    res.send({
+      score: phase2Score,
+      maxScore: phase2MaxScore,
+      results,
+      submission: updatedSubmission
+    });
+  } catch (error) {
+    console.error('Error submitting Phase 2:', error);
+    res.status(500).json({ 
+      message: 'Failed to submit Phase 2', 
       error: error.message 
     });
   }
