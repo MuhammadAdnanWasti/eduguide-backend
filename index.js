@@ -699,7 +699,6 @@ app.post('/practice-exam/generate', async (req, res) => {
   try {
     const { topic } = req.body;
 
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
     const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
 
     const prompt = `Generate exactly 10 multiple choice questions about ${topic}. 
@@ -828,6 +827,60 @@ Make the advice detailed, actionable, and encouraging.`;
     console.error('Error generating career advice:', error);
     res.status(500).json({ 
       message: 'Failed to generate career advice', 
+      error: error.message 
+    });
+  }
+});
+
+// ============ DOUBT SOLVER AI ROUTE ============
+
+app.post('/doubt-solver', async (req, res) => {
+  try {
+    const { image, studentId, studentName, studentEmail } = req.body;
+
+    if (!image) {
+      return res.status(400).json({ message: 'Image is required' });
+    }
+
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+
+    // Create the content with both text and image
+    const prompt = `You are an expert tutor helping students solve their academic questions. 
+    
+Analyze the question in the uploaded image carefully and provide:
+
+1. **Problem Statement**: Clearly state what the question is asking
+2. **Step-by-Step Solution**: Break down the solution into clear, numbered steps
+3. **Detailed Explanation**: Explain the reasoning behind each step
+4. **Final Answer**: Provide the final answer clearly
+5. **Key Concepts**: List the key concepts or formulas used
+6. **Tips**: Provide helpful tips or common mistakes to avoid
+
+Format your response in a clear, educational manner using markdown formatting for better readability.
+Use headings, bullet points, and code blocks where appropriate.`;
+
+    const imagePart = {
+      inlineData: {
+        data: image,
+        mimeType: 'image/jpeg'
+      }
+    };
+
+    const result = await model.generateContent([prompt, imagePart]);
+    const response = await result.response;
+    const solution = response.text();
+
+    res.json({ 
+      solution,
+      studentId,
+      studentName,
+      studentEmail,
+      solvedAt: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error solving doubt:', error);
+    res.status(500).json({ 
+      message: 'Failed to solve doubt', 
       error: error.message 
     });
   }
