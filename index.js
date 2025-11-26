@@ -32,6 +32,7 @@ async function run() {
     const announcementCollection=client.db('eduguideai').collection('announcements')
     const practiceExamCollection=client.db('eduguideai').collection('practiceExams')
     const assignmentMCQCollection=client.db('eduguideai').collection('assignmentMCQs')
+    const doubtCollection=client.db('eduguideai').collection('doubts')
     
     // Initialize Gemini AI
     const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
@@ -870,17 +871,88 @@ Use headings, bullet points, and code blocks where appropriate.`;
     const response = await result.response;
     const solution = response.text();
 
+    // Save doubt and solution to database
+    const doubtRecord = {
+      studentId,
+      studentName,
+      studentEmail,
+      imageData: image,
+      solution,
+      solvedAt: new Date().toISOString(),
+      createdAt: new Date().toISOString()
+    };
+
+    const dbResult = await doubtCollection.insertOne(doubtRecord);
+
     res.json({ 
       solution,
       studentId,
       studentName,
       studentEmail,
-      solvedAt: new Date().toISOString()
+      solvedAt: doubtRecord.solvedAt,
+      doubtId: dbResult.insertedId
     });
   } catch (error) {
     console.error('Error solving doubt:', error);
     res.status(500).json({ 
       message: 'Failed to solve doubt', 
+      error: error.message 
+    });
+  }
+});
+
+// GET - Get all doubts for a specific student
+app.get('/doubts/student/:studentId', async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    const doubts = await doubtCollection.find({ studentId }).sort({ solvedAt: -1 }).toArray();
+    res.send(doubts);
+  } catch (error) {
+    console.error('Error fetching doubts:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch doubts', 
+      error: error.message 
+    });
+  }
+});
+
+// GET - Get single doubt by ID
+app.get('/doubts/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    const doubt = await doubtCollection.findOne({ _id: new ObjectId(id) });
+    
+    if (!doubt) {
+      return res.status(404).json({ message: 'Doubt not found' });
+    }
+    
+    res.send(doubt);
+  } catch (error) {
+    console.error('Error fetching doubt:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch doubt', 
+      error: error.message 
+    });
+  }
+});
+
+// DELETE - Delete a doubt
+app.delete('/doubts/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    const result = await doubtCollection.deleteOne({ _id: new ObjectId(id) });
+    
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: 'Doubt not found' });
+    }
+    
+    res.send({ message: 'Doubt deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting doubt:', error);
+    res.status(500).json({ 
+      message: 'Failed to delete doubt', 
       error: error.message 
     });
   }
