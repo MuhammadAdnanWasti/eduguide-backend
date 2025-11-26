@@ -2,6 +2,7 @@ const express = require('express')
 const app = express()
 const { MongoClient, ServerApiVersion } = require('mongodb');
 const cors=require('cors')
+const { GoogleGenerativeAI } = require('@google/generative-ai')
 require('dotenv').config()
 const port =process.env.PORT || 3000
 app.use(cors())
@@ -28,6 +29,8 @@ async function run() {
     const submissionCollection=client.db('eduguideai').collection('submissions')
     const courseCollection=client.db('eduguideai').collection('courses')
     const enrollmentCollection=client.db('eduguideai').collection('enrollments')
+    const announcementCollection=client.db('eduguideai').collection('announcements')
+    const practiceExamCollection=client.db('eduguideai').collection('practiceExams')
     app.post('/users', async(req,res)=>{
  try {
     const { uid, name, email, photoURL, userType, createdAt, provider } = req.body;
@@ -247,6 +250,20 @@ app.get('/courses', async (req, res) => {
   }
 });
 
+// GET - Get featured courses only
+app.get('/courses/featured', async (req, res) => {
+  try {
+    const featuredCourses = await courseCollection.find({ featured: true }).sort({ createdAt: -1 }).toArray();
+    res.send(featuredCourses);
+  } catch (error) {
+    console.error('Error fetching featured courses:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch featured courses', 
+      error: error.message 
+    });
+  }
+});
+
 // GET - Get single course by ID
 app.get('/courses/:id', async (req, res) => {
   try {
@@ -412,6 +429,258 @@ app.delete('/enrollments/:id', async (req, res) => {
     });
   }
 });
+
+// ============ ANNOUNCEMENT ROUTES ============
+
+// POST - Create announcement
+app.post('/announcements', async (req, res) => {
+  try {
+    const newAnnouncement = {
+      ...req.body,
+      publishedDate: new Date().toISOString(),
+      createdAt: new Date().toISOString()
+    };
+    
+    const result = await announcementCollection.insertOne(newAnnouncement);
+    res.status(201).json({ 
+      message: 'Announcement created successfully', 
+      announcementId: result.insertedId 
+    });
+  } catch (error) {
+    console.error('Error creating announcement:', error);
+    res.status(500).json({ 
+      message: 'Failed to create announcement', 
+      error: error.message 
+    });
+  }
+});
+
+// GET - Get all announcements
+app.get('/announcements', async (req, res) => {
+  try {
+    const announcements = await announcementCollection.find().sort({ publishedDate: -1 }).toArray();
+    res.send(announcements);
+  } catch (error) {
+    console.error('Error fetching announcements:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch announcements', 
+      error: error.message 
+    });
+  }
+});
+
+// GET - Get single announcement by ID
+app.get('/announcements/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    const announcement = await announcementCollection.findOne({ _id: new ObjectId(id) });
+    
+    if (!announcement) {
+      return res.status(404).json({ message: 'Announcement not found' });
+    }
+    
+    res.send(announcement);
+  } catch (error) {
+    console.error('Error fetching announcement:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch announcement', 
+      error: error.message 
+    });
+  }
+});
+
+// PATCH - Update announcement
+app.patch('/announcements/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    const updateData = { ...req.body };
+    delete updateData._id;
+    
+    const result = await announcementCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updateData },
+      { returnDocument: 'after' }
+    );
+
+    if (!result) {
+      return res.status(404).json({ message: 'Announcement not found' });
+    }
+
+    res.json({ message: 'Announcement updated successfully', announcement: result });
+  } catch (error) {
+    console.error('Error updating announcement:', error);
+    res.status(500).json({ 
+      message: 'Failed to update announcement', 
+      error: error.message 
+    });
+  }
+});
+
+// DELETE - Delete announcement
+app.delete('/announcements/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { ObjectId } = require('mongodb');
+    const result = await announcementCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: 'Announcement not found' });
+    }
+
+    res.json({ message: 'Announcement deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting announcement:', error);
+    res.status(500).json({ 
+      message: 'Failed to delete announcement', 
+      error: error.message 
+    });
+  }
+});
+
+
+// ============ PRACTICE EXAM ROUTES ============
+
+// POST - Generate practice exam questions
+app.post('/practice-exam/generate', async (req, res) => {
+  try {
+    const { topic } = req.body;
+
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+
+    const prompt = `Generate exactly 10 multiple choice questions about ${topic}. 
+
+For each question, provide:
+- The question text
+- Four options (A, B, C, D)
+- The correct answer (A, B, C, or D)
+
+Format your response as a valid JSON array with this exact structure:
+[
+  {
+    "question": "Question text here?",
+    "options": {
+      "A": "Option A text",
+      "B": "Option B text",
+      "C": "Option C text",
+      "D": "Option D text"
+    },
+    "correctAnswer": "A"
+  }
+]
+
+Make the questions challenging but fair, covering different aspects of ${topic}. Return ONLY the JSON array, no additional text.`;
+
+    const result = await model.generateContent(prompt);
+    const response = await result.response;
+    let text = response.text();
+    
+    // Clean up the response - remove markdown code blocks if present
+    text = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+    
+    const questions = JSON.parse(text);
+    
+    res.json({ questions });
+  } catch (error) {
+    console.error('Error generating practice exam:', error);
+    res.status(500).json({ 
+      message: 'Failed to generate practice exam', 
+      error: error.message 
+    });
+  }
+});
+
+// POST - Submit practice exam and save result
+app.post('/practice-exam/submit', async (req, res) => {
+  try {
+    const { studentId, studentName, studentEmail, topic, score, totalQuestions, answers, submittedAt } = req.body;
+
+    const examResult = {
+      studentId,
+      studentName,
+      studentEmail,
+      topic,
+      score,
+      totalQuestions,
+      percentage: (score / totalQuestions) * 100,
+      answers,
+      submittedAt: submittedAt || new Date().toISOString()
+    };
+
+    const result = await practiceExamCollection.insertOne(examResult);
+    
+    res.status(201).json({ 
+      message: 'Exam result saved successfully', 
+      resultId: result.insertedId,
+      percentage: examResult.percentage
+    });
+  } catch (error) {
+    console.error('Error saving exam result:', error);
+    res.status(500).json({ 
+      message: 'Failed to save exam result', 
+      error: error.message 
+    });
+  }
+});
+
+// GET - Get all practice exam results for a student
+app.get('/practice-exam/results/:studentId', async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    const results = await practiceExamCollection.find({ studentId }).sort({ submittedAt: -1 }).toArray();
+    res.send(results);
+  } catch (error) {
+    console.error('Error fetching exam results:', error);
+    res.status(500).json({ 
+      message: 'Failed to fetch exam results', 
+      error: error.message 
+    });
+  }
+});
+
+// ============ CAREER ADVICE AI ROUTE ============
+
+app.post('/career-advice', async (req, res) => {
+  try {
+    const { name, currentRole, currentCountry, skills, careerGoals } = req.body;
+
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+
+    const prompt = `You are a professional career advisor. Please provide personalized career advice based on the following information:
+
+Name: ${name}
+Current Role: ${currentRole}
+Current Country: ${currentCountry}
+Skills: ${skills}
+Career Goals: ${careerGoals}
+
+Please provide:
+1. An assessment of their current position
+2. Specific steps to achieve their career goals
+3. Skills they should develop
+4. Potential career paths
+5. Industry trends relevant to their goals
+6. Networking and professional development recommendations
+
+Make the advice detailed, actionable, and encouraging.`;
+
+    const result = await model.generateContent(prompt);
+    const response = await result.response;
+    const text = response.text();
+
+    res.json({ advice: text });
+  } catch (error) {
+    console.error('Error generating career advice:', error);
+    res.status(500).json({ 
+      message: 'Failed to generate career advice', 
+      error: error.message 
+    });
+  }
+});
+
 
     await client.connect();
     // Send a ping to confirm a successful connection
